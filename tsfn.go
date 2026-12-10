@@ -1,14 +1,7 @@
 package napi
 
 /*
-#include <node/node_api.h>
-
-extern void napiCallWrappedTsfnCallJsFn(
-	napi_env env,
-	napi_value js_callback,
-	void *context,
-	void *data
-);
+#include "napi_go_token.h"
 */
 import "C"
 
@@ -28,10 +21,19 @@ type tsfnContext struct {
 func napiCallWrappedTsfnCallJsFn(
 	env C.napi_env,
 	jsCallback C.napi_value,
-	contextPtr, dataPtr unsafe.Pointer,
+	contextToken, dataToken C.uintptr_t,
 ) {
-	dataHandle := cgo.Handle(dataPtr)
-	context := cgo.Handle(contextPtr).Value().(tsfnContext)
+	dataHandle := cgo.Handle(dataToken)
+
+	// Node passes a NULL env for calls still queued when the function is
+	// finalized. The finalizer has already deleted the context handle, so only
+	// release this call's data.
+	if env == nil {
+		dataHandle.Delete()
+		return
+	}
+
+	context := cgo.Handle(contextToken).Value().(tsfnContext)
 	context.realFn(
 		Env(env),
 		Value(jsCallback),
@@ -60,26 +62,33 @@ func CreateThreadsafeFunction(
 	threadFinalizeFnHint any, threadFinalizeFn FinalizeFn,
 	context any, callJsFn TsfnCallJsFn,
 ) (ThreadsafeFunction, Status) {
+	finalizeData := wrapFinalizeFnData(tsfnFinalize, tsfnFinalizeData{
+		realFn:   threadFinalizeFn,
+		realData: threadFinalizeFnHint,
+	})
+	contextHandle := cgo.NewHandle(tsfnContext{
+		realFn:      callJsFn,
+		realContext: context,
+	})
+
 	var result ThreadsafeFunction
-	status := Status(C.napi_create_threadsafe_function(
+	status := Status(C.napiGoCreateTsfn(
 		C.napi_env(env),
 		C.napi_value(fn),
 		C.napi_value(asyncResource),
 		C.napi_value(asyncResourceName),
 		C.size_t(maxQueueSize),
 		C.size_t(initialThreadCount),
-		wrapFinalizeFnData(tsfnFinalize, tsfnFinalizeData{
-			realFn:   threadFinalizeFn,
-			realData: threadFinalizeFnHint,
-		}),
-		(*[0]byte)(_cCallWrappedFinalizeFn),
-		unsafe.Pointer(cgo.NewHandle(tsfnContext{
-			realFn:      callJsFn,
-			realContext: context,
-		})),
-		(*[0]byte)(C.napiCallWrappedTsfnCallJsFn),
+		C.uintptr_t(finalizeData),
+		C.uintptr_t(contextHandle),
 		(*C.napi_threadsafe_function)(unsafe.Pointer(&result)),
 	))
+	if status != StatusOK {
+		// Node keeps neither token and never runs the finalizer when creation
+		// fails.
+		finalizeData.Delete()
+		contextHandle.Delete()
+	}
 	return result, status
 }
 
@@ -93,11 +102,19 @@ func CallThreadsafeFunction(
 	if len(blocking) > 0 && !blocking[0] {
 		callMode = C.napi_tsfn_nonblocking
 	}
-	return Status(C.napi_call_threadsafe_function(
+
+	dataHandle := cgo.NewHandle(data)
+	status := Status(C.napiGoCallTsfn(
 		C.napi_threadsafe_function(fn),
-		unsafe.Pointer(cgo.NewHandle(data)),
+		C.uintptr_t(dataHandle),
 		callMode,
 	))
+	if status != StatusOK {
+		// Node queues the data only on success, so the call-js callback that
+		// would delete the handle never runs.
+		dataHandle.Delete()
+	}
+	return status
 }
 
 func AcquireThreadsafeFunction(fn ThreadsafeFunction) Status {
