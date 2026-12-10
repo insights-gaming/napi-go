@@ -16,7 +16,9 @@ production code still uses only Go 1.18-compatible APIs. Run the script in a
 dedicated PowerShell process because it sets build environment variables.
 Generated files and caches stay under `.test-tmp/lifetime`. The runner waits for
 Electron and fails on its exit code (`electron.exe` is a GUI-subsystem program,
-so PowerShell would not otherwise wait for it).
+so PowerShell would not otherwise wait for it). If Electron is still running
+after `-TimeoutSeconds` (default 300), for example because a threadsafe function
+was left referenced, the runner kills it and fails.
 
 The fixture covers threadsafe functions called from several goroutines while
 their stacks grow and shrink under continuous GC, threadsafe-function creation
