@@ -1,6 +1,9 @@
 param(
     [Parameter(Mandatory = $true)][string]$HeadersPath,
-    [Parameter(Mandatory = $true)][string]$RuntimePath
+    [Parameter(Mandatory = $true)][string]$RuntimePath,
+    # A regression that leaves a threadsafe function referenced keeps Electron's
+    # event loop alive forever, so the test run needs a deadline.
+    [ValidateRange(1, 86400)][int]$TimeoutSeconds = 300
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
@@ -31,14 +34,26 @@ if (!$exports) { throw 'No Node-API exports found' }
 @('EXPORTS') + $exports | Set-Content "$build/node.def"
 dlltool -d "$build/node.def" -D node.exe -y "$build/libnode-delay.a"
 if ($LASTEXITCODE -ne 0) { throw 'Cannot create delay import library' }
-$env:CGO_LDFLAGS = "-L `"$build`" -lnode-delay -Wl,--wrap=napi_create_function -Wl,--wrap=napi_add_finalizer -Wl,--wrap=napi_set_instance_data"
+$env:CGO_LDFLAGS = "-L `"$build`" -lnode-delay -Wl,--wrap=napi_create_function -Wl,--wrap=napi_add_finalizer -Wl,--wrap=napi_set_instance_data -Wl,--wrap=napi_create_threadsafe_function -Wl,--wrap=napi_call_threadsafe_function"
 Push-Location $repo
 try {
     go build -p 2 -gcflags=all=-d=checkptr=2 -buildmode=c-shared -o "$build/lifetime.node" ./tests/lifetime
     if ($LASTEXITCODE -ne 0) { throw 'Lifetime addon build failed' }
     $env:ELECTRON_RUN_AS_NODE = '1'
-    & $runtime --expose-gc "$PSScriptRoot/test.cjs" "$build/lifetime.node"
-    if ($LASTEXITCODE -ne 0) { throw 'Lifetime integration test failed' }
+    # electron.exe is a GUI-subsystem program, so `&` would not wait for it or
+    # set $LASTEXITCODE. Wait explicitly, with a deadline, and check its own
+    # exit code.
+    $test = Start-Process -FilePath $runtime -NoNewWindow -PassThru -ArgumentList @(
+        '--expose-gc', "`"$PSScriptRoot/test.cjs`"", "`"$build/lifetime.node`""
+    )
+    # Open the process handle now, so ExitCode is still readable after exit.
+    $null = $test.Handle
+    if (!$test.WaitForExit($TimeoutSeconds * 1000)) {
+        $test.Kill()
+        $test.WaitForExit()
+        throw "Lifetime integration test timed out after $TimeoutSeconds seconds"
+    }
+    if ($test.ExitCode -ne 0) { throw "Lifetime integration test failed (exit $($test.ExitCode))" }
 } finally {
     Pop-Location
 }

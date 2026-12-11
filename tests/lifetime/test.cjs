@@ -3,6 +3,30 @@ const { Worker, isMainThread, parentPort } = require('node:worker_threads');
 const addonPath = process.argv[2];
 const addon = require(addonPath);
 
+async function waitForTsfnCollected(expected, message) {
+  for (let attempt = 0; attempt < 100 && addon.tsfnCollect() !== expected; attempt++) {
+    global.gc();
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(addon.tsfnCollect(), expected, message);
+}
+
+// Runs first so handle values are still small, as early in a real session,
+// when a handle in a Go pointer slot is fatal.
+async function exerciseTsfn() {
+  const initial = addon.tsfnCollect();
+  assert.equal(addon.tsfnFailures(), 3);
+  await waitForTsfnCollected(initial + 3, 'failed creation and calls must release their handles');
+  assert.equal(await addon.tsfnStress(), 3000);
+  await waitForTsfnCollected(initial + 3003, 'threadsafe function calls must release their data');
+
+  // An abort finalizes first, deleting the context, then drains queued calls
+  // with a NULL env.
+  const beforeAbort = addon.tsfnCollect();
+  assert.equal(addon.tsfnAbortQueued(), 51);
+  await waitForTsfnCollected(beforeAbort + 51, 'an aborted function must release its context and queued data');
+}
+
 async function exercise() {
   const initialCollected = addon.collect();
   const initialCount = addon.count();
@@ -36,6 +60,7 @@ async function exercise() {
 }
 
 (async () => {
+  if (isMainThread) await exerciseTsfn();
   await exercise();
   if (isMainThread) {
     for (let i = 0; i < 3; i++) {
@@ -50,7 +75,7 @@ async function exercise() {
       }
       assert.equal(addon.collect(), initialCollected + 103, 'worker teardown must release live callbacks');
     }
-    console.log('PASS: callback GC, creation failures, async GC, instance replacement and worker teardown');
+    console.log('PASS: threadsafe functions, callback GC, creation failures, async GC, instance replacement and worker teardown');
   } else {
     global.retainedUntilShutdown = addon.makeCallback();
     assert.equal(global.retainedUntilShutdown(), 42);

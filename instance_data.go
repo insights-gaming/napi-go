@@ -2,41 +2,7 @@ package napi
 
 /*
 #include <stdlib.h>
-#include <stdint.h>
-#include <node/node_api.h>
-
-// Tokens are integers, never addresses of Go memory. Convert in C so Go's
-// pointer checks do not interpret a handle or ID as a Go pointer.
-static void *napiGoToken(uintptr_t token) { return (void *)token; }
-static uintptr_t napiGoTokenValue(void *token) { return (uintptr_t)token; }
-
-extern void DeleteInstanceData(
-	napi_env env,
-	void *finalize_data,
-	void *finalize_hint
-);
-
-extern void DeleteCallbackData(
-	napi_env env,
-	void *finalize_data,
-	void *finalize_hint
-);
-
-extern napi_value ExecuteCallback(
-	napi_env env,
-	napi_callback_info info
-);
-
-extern void ExecuteAsyncExecuteCallback(
-	napi_env env,
-	void *data
-);
-
-extern void ExecuteAsyncCompleteCallback(
-	napi_env env,
-	napi_status status,
-	void *data
-);
+#include "napi_go_token.h"
 */
 import "C"
 
@@ -132,18 +98,18 @@ func InitializeInstanceData(env Env) Status {
 //export DeleteInstanceData
 func DeleteInstanceData(
 	env C.napi_env,
-	finalizeData, finalizeHint unsafe.Pointer,
+	finalizeData C.uintptr_t,
 ) {
-	instanceDataHandle := cgo.Handle(C.napiGoTokenValue(finalizeData))
+	instanceDataHandle := cgo.Handle(finalizeData)
 	instanceDataHandle.Delete()
 }
 
 //export DeleteCallbackData
 func DeleteCallbackData(
 	cEnv C.napi_env,
-	finalizeData, finalizeHint unsafe.Pointer,
+	finalizeData C.uintptr_t,
 ) {
-	handle := cgo.Handle(C.napiGoTokenValue(finalizeData))
+	handle := cgo.Handle(finalizeData)
 	registration := handle.Value().(callbackRegistration)
 	registration.owner.DeleteCallback(registration.id)
 	handle.Delete()
@@ -169,22 +135,14 @@ func ExecuteCallback(
 		}
 	}()
 
-	argc := C.size_t(0)
-	var cData unsafe.Pointer
-	status := Status(C.napi_get_cb_info(
-		cEnv,
-		cInfo,
-		&argc,
-		nil,
-		nil,
-		&cData,
-	))
+	var token C.uintptr_t
+	status := Status(C.napiGoGetCallbackToken(cEnv, cInfo, &token))
 
 	if status != StatusOK {
 		panic(StatusError(status))
 	}
 
-	registration := cgo.Handle(C.napiGoTokenValue(cData)).Value().(callbackRegistration)
+	registration := cgo.Handle(token).Value().(callbackRegistration)
 	callbackData := registration.owner.GetCallback(registration.id)
 
 	info := CallbackInfo(cInfo)
@@ -193,7 +151,7 @@ func ExecuteCallback(
 }
 
 //export ExecuteAsyncExecuteCallback
-func ExecuteAsyncExecuteCallback(cEnv C.napi_env, cData unsafe.Pointer) {
+func ExecuteAsyncExecuteCallback(cEnv C.napi_env, cData C.uintptr_t) {
 	env := Env(cEnv)
 	defer func() {
 		err := recover()
@@ -217,7 +175,7 @@ func ExecuteAsyncExecuteCallback(cEnv C.napi_env, cData unsafe.Pointer) {
 		panic(StatusError(status))
 	}
 
-	id := NapiGoAsyncWorkID(C.napiGoTokenValue(cData))
+	id := NapiGoAsyncWorkID(cData)
 	asyncWorkData := instanceData.GetAsyncWorkData().GetAsyncWork(id)
 	asyncWorkData.Execute(env)
 }
@@ -226,7 +184,7 @@ func ExecuteAsyncExecuteCallback(cEnv C.napi_env, cData unsafe.Pointer) {
 func ExecuteAsyncCompleteCallback(
 	cEnv C.napi_env,
 	cStatus C.napi_status,
-	cData unsafe.Pointer,
+	cData C.uintptr_t,
 ) {
 	env := Env(cEnv)
 	defer func() {
@@ -251,23 +209,20 @@ func ExecuteAsyncCompleteCallback(
 		panic(StatusError(status))
 	}
 
-	id := NapiGoAsyncWorkID(C.napiGoTokenValue(cData))
+	id := NapiGoAsyncWorkID(cData)
 	asyncWorkData := instanceData.GetAsyncWorkData().GetAsyncWork(id)
 	asyncWorkData.Complete(env, Status(cStatus))
 }
 
 func getInstanceDataHandle(env Env) (cgo.Handle, Status) {
-	var result unsafe.Pointer
-	status := Status(C.napi_get_instance_data(
-		C.napi_env(env),
-		&result,
-	))
+	var token C.uintptr_t
+	status := Status(C.napiGoGetInstanceToken(C.napi_env(env), &token))
 
-	if status != StatusOK || result == nil {
+	if status != StatusOK || token == 0 {
 		return cgo.Handle(0), status
 	}
 
-	return cgo.Handle(C.napiGoTokenValue(result)), status
+	return cgo.Handle(token), status
 }
 
 func getInstanceData(env Env) (InstanceDataProvider, Status) {
@@ -288,11 +243,9 @@ func setInstanceData(env Env, data *NapiGoInstanceData) Status {
 	}
 
 	dataHandle := cgo.NewHandle(data)
-	status = Status(C.napi_set_instance_data(
+	status = Status(C.napiGoSetInstanceToken(
 		C.napi_env(env),
-		C.napiGoToken(C.uintptr_t(dataHandle)),
-		C.napi_finalize(C.DeleteInstanceData),
-		nil,
+		C.uintptr_t(dataHandle),
 	))
 	if status != StatusOK {
 		dataHandle.Delete()
@@ -337,26 +290,22 @@ func (d *NapiGoInstanceCallbackData) CreateCallback(
 
 	callbackState := d.insert(cb)
 	handle := cgo.NewHandle(callbackRegistration{owner: d, id: callbackState.ID})
-	data := C.napiGoToken(C.uintptr_t(handle))
+	token := C.uintptr_t(handle)
 
 	var result Value
-	status := Status(C.napi_create_function(
+	status := Status(C.napiGoCreateFunction(
 		C.napi_env(env),
 		cname,
 		C.size_t(len([]byte(name))),
-		C.napi_callback(C.ExecuteCallback),
-		data,
+		token,
 		(*C.napi_value)(unsafe.Pointer(&result)),
 	))
 
 	if status == StatusOK {
-		status = Status(C.napi_add_finalizer(
+		status = Status(C.napiGoAddCallbackFinalizer(
 			C.napi_env(env),
 			C.napi_value(result),
-			data,
-			C.napi_finalize(C.DeleteCallbackData),
-			nil,
-			nil,
+			token,
 		))
 	}
 	if status != StatusOK {
@@ -421,13 +370,11 @@ func (d *NapiGoInstanceAsyncWorkData) CreateAsyncWork(
 	result := AsyncWork{
 		ID: asyncWorkState.ID,
 	}
-	status := Status(C.napi_create_async_work(
+	status := Status(C.napiGoCreateAsyncWork(
 		C.napi_env(env),
 		C.napi_value(asyncResource),
 		C.napi_value(asyncResourceName),
-		C.napi_async_execute_callback(C.ExecuteAsyncExecuteCallback),
-		C.napi_async_complete_callback(C.ExecuteAsyncCompleteCallback),
-		C.napiGoToken(C.uintptr_t(asyncWorkState.ID)),
+		C.uintptr_t(asyncWorkState.ID),
 		(*C.napi_async_work)(unsafe.Pointer(&result.Handle)),
 	))
 	if status != StatusOK {

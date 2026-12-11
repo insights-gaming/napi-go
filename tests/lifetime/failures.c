@@ -36,6 +36,32 @@ napi_status __wrap_napi_add_finalizer(napi_env env, napi_value value, void *data
   return __real_napi_add_finalizer(env, value, data, finalize, hint, result);
 }
 
+napi_status __real_napi_call_threadsafe_function(napi_threadsafe_function,
+    void *, napi_threadsafe_function_call_mode);
+napi_status __wrap_napi_call_threadsafe_function(napi_threadsafe_function func,
+    void *data, napi_threadsafe_function_call_mode mode) {
+  if (failure == 4) {
+    failure = 0;
+    return napi_generic_failure;
+  }
+  return __real_napi_call_threadsafe_function(func, data, mode);
+}
+
+napi_status __real_napi_create_threadsafe_function(napi_env, napi_value,
+    napi_value, napi_value, size_t, size_t, void *, napi_finalize, void *,
+    napi_threadsafe_function_call_js, napi_threadsafe_function *);
+napi_status __wrap_napi_create_threadsafe_function(napi_env env,
+    napi_value func, napi_value resource, napi_value name, size_t max_queue,
+    size_t threads, void *finalize_data, napi_finalize finalize, void *context,
+    napi_threadsafe_function_call_js call_js, napi_threadsafe_function *result) {
+  if (failure == 5) {
+    failure = 0;
+    return napi_generic_failure;
+  }
+  return __real_napi_create_threadsafe_function(env, func, resource, name,
+      max_queue, threads, finalize_data, finalize, context, call_js, result);
+}
+
 #ifdef _WIN32
 // Same delay-load convention as the native uploader consumer.
 #include <windows.h>
